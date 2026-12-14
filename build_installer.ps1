@@ -24,6 +24,7 @@ if ($versionParts.Count -lt 2 -or $versionParts.Count -gt 4 -or
 while ($versionParts.Count -lt 4) { $versionParts += "0" }
 $versionTuple = "(" + ($versionParts -join ", ") + ")"
 $versionInfo = Join-Path $workspace "work\version_info_$Version.txt"
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $versionInfo) | Out-Null
 $versionTemplate = Get-Content -LiteralPath (Join-Path $appDir "version_info.txt") -Raw
 $versionTemplate = $versionTemplate.Replace("filevers=(1, 0, 0, 0)", "filevers=$versionTuple")
 $versionTemplate = $versionTemplate.Replace("prodvers=(1, 0, 0, 0)", "prodvers=$versionTuple")
