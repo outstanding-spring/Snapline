@@ -4,9 +4,11 @@ Windows용 간편 스크린샷 앱입니다. Python 3.10 이상이 필요합니�
 
 ## 실행
 
-`run_snapline.bat`을 실행하면 필요한 라이브러리를 설치하고 앱을 시작합니다. 또는 PowerShell에서 `python -m pip install -r requirements.txt` 후 `python .\snapline.py`를 실행하세요. 앱은 처음부터 알림 영역(시스템 트레이)에서 실행됩니다. 트레이 메뉴의 `Snapline 열기`를 선택해 창을 표시하세요.
+`run_snapline.bat`을 실행하면 필요한 라이브러리를 설치하고 앱을 시작합니다. 또는 PowerShell에서 `python -m pip install -r requirements.txt` 후 `pythonw .\snapline.py`를 실행하세요. 앱은 처음부터 알림 영역(시스템 트레이)에서 실행됩니다. 트레이 메뉴의 `Snapline 열기`를 선택해 창을 표시하세요. Windows 자동 실행도 콘솔 없이 시작됩니다.
 
 ## 설치 파일
+
+처음 업데이트 기능을 사용하려면 기존 Snapline을 완전히 종료한 뒤 `v1.0.2` 이상 설치 파일을 한 번 설치하세요. 이후에는 앱의 **업데이트** 버튼에서 GitHub 최신 릴리스를 확인하고 설치 파일을 받을 수 있습니다. 다운로드가 끝나면 **설치 시작**을 눌러 업데이트합니다. 설치 파일의 크기와 SHA-256을 GitHub 릴리스 정보와 비교합니다.
 
 Windows x64 설치 파일은 GitHub 저장소의 **Releases**에서 받을 수 있습니다. 무서명 빌드는 처음 실행할 때 Windows SmartScreen 경고가 표시될 수 있습니다.
 

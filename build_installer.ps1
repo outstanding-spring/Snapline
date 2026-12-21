@@ -1,4 +1,4 @@
-param([string]$Version = "1.0.0")
+param([string]$Version = "1.0.2")
 $ErrorActionPreference = "Stop"
 
 $appDir = $PSScriptRoot
@@ -31,10 +31,13 @@ $versionTemplate = $versionTemplate.Replace("prodvers=(1, 0, 0, 0)", "prodvers=$
 $versionTemplate = $versionTemplate.Replace("'FileVersion', '1.0.0'", "'FileVersion', '$Version'")
 $versionTemplate = $versionTemplate.Replace("'ProductVersion', '1.0.0'", "'ProductVersion', '$Version'")
 [System.IO.File]::WriteAllText($versionInfo, $versionTemplate, [System.Text.UTF8Encoding]::new($false))
+$appVersionFile = Join-Path $workspace "work\app_version.txt"
+[System.IO.File]::WriteAllText($appVersionFile, $Version, [System.Text.UTF8Encoding]::new($false))
 
 python -m PyInstaller --clean --noconfirm --windowed --onedir `
     --name Snapline --icon (Join-Path $appDir "Snapline.ico") `
     --version-file $versionInfo `
+    --add-data "$appVersionFile;." `
     --hidden-import pystray._win32 `
     --distpath $distRoot --workpath $buildRoot --specpath $specRoot $source
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed." }

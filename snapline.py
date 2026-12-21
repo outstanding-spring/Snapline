@@ -3,17 +3,22 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import hashlib
 import json
 import os
 import queue
 import re
+import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.request
+import uuid
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 try:
     from PIL import Image, ImageGrab, ImageTk
@@ -21,11 +26,81 @@ except ImportError:
     Image = ImageGrab = ImageTk = None
 
 APP = "Snapline"
+SOURCE_VERSION = "1.0.2"
+RELEASE_API = "https://api.github.com/repos/outstanding-spring/Snapline/releases/latest"
 ROOT = Path(os.getenv("APPDATA", Path.home())) / "Snapline"
 CONFIG = ROOT / "settings.json"
 HISTORY = ROOT / "history.json"
 DEFAULTS = {"folder": str(Path.home() / "Pictures" / "Snapline"), "auto_save": True,
             "auto_copy": False, "startup": False, "hotkey": "<Control-Shift-s>"}
+
+
+def app_version():
+    if getattr(sys, "frozen", False):
+        try:
+            return (Path(sys._MEIPASS) / "app_version.txt").read_text(encoding="utf-8").strip()
+        except (OSError, AttributeError):
+            pass
+    return SOURCE_VERSION
+
+
+def version_parts(version):
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError("버전 형식을 확인할 수 없습니다.")
+    return tuple(map(int, version.split(".")))
+
+
+def latest_release():
+    request = urllib.request.Request(RELEASE_API, headers={
+        "User-Agent": "Snapline/" + app_version(), "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        release = json.load(response)
+    tag = str(release.get("tag_name", ""))
+    if not tag.startswith("v"):
+        raise ValueError("GitHub 릴리스 버전을 확인할 수 없습니다.")
+    version = tag[1:]
+    version_parts(version)
+    name = f"Snapline-Setup-{version}.exe"
+    asset = next((item for item in release.get("assets", []) if item.get("name") == name), None)
+    return version, asset
+
+
+def download_release(version, asset, cancel, progress):
+    name = f"Snapline-Setup-{version}.exe"
+    url = f"https://github.com/outstanding-spring/Snapline/releases/download/v{version}/{name}"
+    digest = str(asset.get("digest", ""))
+    if asset.get("browser_download_url") != url or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+        raise ValueError("설치 파일의 주소 또는 SHA-256 정보를 확인할 수 없습니다.")
+    size = int(asset.get("size", 0))
+    if size <= 0:
+        raise ValueError("설치 파일 크기를 확인할 수 없습니다.")
+    folder = Path(tempfile.gettempdir()) / "Snapline-updates"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / name
+    partial = folder / (name + "." + uuid.uuid4().hex + ".part")
+    checksum, received, reported = hashlib.sha256(), 0, -1
+    request = urllib.request.Request(url, headers={"User-Agent": "Snapline/" + app_version()})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response, partial.open("wb") as output:
+            while not cancel.is_set():
+                chunk = response.read(128 * 1024)
+                if not chunk:
+                    break
+                received += len(chunk)
+                if received > size:
+                    raise ValueError("설치 파일 크기가 릴리스 정보와 다릅니다.")
+                output.write(chunk); checksum.update(chunk)
+                percent = received * 100 // size
+                if percent != reported:
+                    progress(percent); reported = percent
+        if cancel.is_set():
+            return None
+        if received != size or checksum.hexdigest().lower() != digest[7:].lower():
+            raise ValueError("설치 파일의 SHA-256 또는 크기가 릴리스 정보와 다릅니다.")
+        partial.replace(target)
+        return target
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def tk_hotkey(value):
@@ -109,6 +184,8 @@ class Snapline:
         except Exception:
             pass
         self.settings["hotkey"] = tk_hotkey(self.settings.get("hotkey") or DEFAULTS["hotkey"])
+        if self.settings.get("startup", False):
+            self._startup(True)
         self.history = []
         try:
             self.history = json.loads(HISTORY.read_text(encoding="utf-8"))
@@ -121,6 +198,8 @@ class Snapline:
         # Use the standard Windows Korean sans-serif font across the interface.
         self.root.option_add("*Font", "{맑은 고딕} 10")
         self.exiting = False
+        self._popups = {}
+        self.root.bind_class("SnaplinePopup", "<Escape>", self._close_popup)
         self.root.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
         self.root.bind("<Escape>", lambda _e: self._hide_to_tray())
         self.root.bind("<Unmap>", self._on_main_unmap)
@@ -208,6 +287,44 @@ class Snapline:
         if not self.exiting:
             self.root.withdraw()
 
+    def _manage_popup(self, window, on_close=None, focus=None):
+        """Use the same Escape and title bar close behavior for app popups."""
+        def close(_event=None):
+            if window.winfo_exists():
+                window.destroy()
+                if on_close:
+                    on_close()
+            return "break"
+
+        def forget(event):
+            if event.widget is window:
+                self._popups.pop(window, None)
+
+        def tag_widget(widget):
+            tags = widget.bindtags()
+            if "SnaplinePopup" not in tags:
+                widget.bindtags(("SnaplinePopup", *tags))
+
+        def on_map(event):
+            tag_widget(event.widget)
+
+        self._popups[window] = close
+        tag_widget(window)
+        window.bind("<Map>", on_map, add="+")
+        window.protocol("WM_DELETE_WINDOW", close)
+        window.bind("<Destroy>", forget, add="+")
+        if focus is not None:
+            window.after_idle(lambda: focus.focus_force() if focus.winfo_exists() else None)
+        return close
+
+    def _close_popup(self, event):
+        close = self._popups.get(event.widget.winfo_toplevel())
+        if close:
+            return close()
+
+    def _restore_after_capture_cancel(self):
+        self._show_main()
+
     def _on_main_unmap(self, event):
         if event.widget is self.root and self.root.state() == "iconic":
             self.root.after_idle(self._hide_to_tray)
@@ -244,7 +361,8 @@ class Snapline:
         titlebox = tk.Frame(top, bg=self.BG); titlebox.pack(side="left")
         tk.Label(titlebox, text="Snapline", bg=self.BG, fg=self.TEXT, font=("맑은 고딕", 20, "bold")).pack(anchor="w")
         tk.Label(titlebox, text="캡처를 빠르고 깔끔하게", bg=self.BG, fg=self.MUTED).pack(anchor="w")
-        for label, command in (("캡처 목록", self.show_history), ("설정", self.show_settings)):
+        for label, command in (("캡처 목록", self.show_history), ("설정", self.show_settings),
+                               ("업데이트", self.show_updates)):
             self._button(top, label, command, secondary=True).pack(side="right", padx=(8, 0))
 
         hero = tk.Frame(self.root, bg=self.PANEL, highlightthickness=1, highlightbackground="#292f3e")
@@ -318,6 +436,7 @@ class Snapline:
         overlay.attributes("-topmost", True)
         overlay.attributes("-alpha", .23); overlay.configure(bg="#11131b"); overlay.overrideredirect(True)
         canvas = tk.Canvas(overlay, bg="#11131b", highlightthickness=0, cursor="crosshair"); canvas.pack(fill="both", expand=True)
+        self._manage_popup(overlay, self._restore_after_capture_cancel, canvas)
         self._place_virtual_overlay(overlay)
         canvas.create_text(24, 24, anchor="nw", text="드래그하여 캡처 영역을 지정하세요  ·  Esc 취소", fill="white", font=("맑은 고딕", 14, "bold"))
         state = {"start": None, "rect": None, "guides": []}
@@ -344,7 +463,6 @@ class Snapline:
             else:
                 self.root.deiconify()
         canvas.bind("<ButtonPress-1>", down); canvas.bind("<B1-Motion>", move); canvas.bind("<ButtonRelease-1>", up)
-        overlay.bind("<Escape>", lambda e: (overlay.destroy(), self.root.deiconify()))
         # Red rule-of-thirds guides while dragging.
         canvas.bind("<Motion>", lambda e: None)
 
@@ -352,16 +470,39 @@ class Snapline:
         self.root.withdraw(); self.root.after(250, lambda: self._finish_capture(ImageGrab.grab(all_screens=True).convert("RGB")))
 
     def capture_size(self):
-        w = simpledialog.askinteger("크기 지정 캡처", "가로(px):", initialvalue=800, minvalue=1, parent=self.root)
-        if not w: return
-        h = simpledialog.askinteger("크기 지정 캡처", "세로(px):", initialvalue=600, minvalue=1, parent=self.root)
-        if not h: return
-        self.root.withdraw(); self.root.after(250, lambda: self._size_overlay(w, h))
+        dlg = tk.Toplevel(self.root)
+        dlg.title("크기 지정 캡처"); dlg.configure(bg=self.PANEL); dlg.transient(self.root)
+        tk.Label(dlg, text="캡처 크기 (px)", bg=self.PANEL, fg=self.TEXT,
+                 font=("맑은 고딕", 15, "bold")).pack(anchor="w", padx=20, pady=(16, 8))
+        width, height = tk.StringVar(value="800"), tk.StringVar(value="600")
+        entries = []
+        for label, value in (("가로", width), ("세로", height)):
+            row = tk.Frame(dlg, bg=self.PANEL); row.pack(fill="x", padx=20, pady=5)
+            tk.Label(row, text=label, bg=self.PANEL, fg=self.MUTED, width=6).pack(side="left")
+            entry = tk.Entry(row, textvariable=value, bg=self.CARD, fg=self.TEXT,
+                             insertbackground=self.TEXT, relief="flat", width=12)
+            entry.pack(side="left", ipady=5); entries.append(entry)
+        hint = tk.StringVar()
+        tk.Label(dlg, textvariable=hint, bg=self.PANEL, fg=self.RED).pack(padx=20)
+        def start(_event=None):
+            try:
+                w, h = int(width.get()), int(height.get())
+                if w < 1 or h < 1: raise ValueError
+            except ValueError:
+                hint.set("가로와 세로에 1 이상의 정수를 입력하세요.")
+                return "break"
+            dlg.destroy(); self.root.withdraw()
+            self.root.after(250, lambda: self._size_overlay(w, h))
+            return "break"
+        self._button(dlg, "위치 선택", start).pack(anchor="e", padx=20, pady=(4, 16))
+        self._manage_popup(dlg, focus=entries[0])
+        dlg.bind("<Return>", start)
 
     def _size_overlay(self, w, h):
         vx, vy, vw, vh = virtual_screen()
         ov = tk.Toplevel(self.root); ov.attributes("-topmost", True); ov.attributes("-alpha", .12); ov.configure(bg="#10131b"); ov.overrideredirect(True)
         c = tk.Canvas(ov, bg="#10131b", highlightthickness=0, cursor="crosshair"); c.pack(fill="both", expand=True)
+        self._manage_popup(ov, self._restore_after_capture_cancel, c)
         self._place_virtual_overlay(ov)
         c.create_text(24,24,anchor="nw",text=f"{w} × {h} 영역을 둘 위치를 클릭하세요  ·  Esc 취소",fill="white",font=("맑은 고딕",14,"bold"))
         rect = c.create_rectangle(0,0,w,h,outline=self.RED,width=3)
@@ -369,7 +510,7 @@ class Snapline:
         def click(e):
             box=(e.x+vx,e.y+vy,e.x+vx+w,e.y+vy+h); ov.destroy()
             self.root.after(150,lambda:self._capture_box(box))
-        c.bind("<Button-1>",click); ov.bind("<Escape>",lambda e:(ov.destroy(),self.root.deiconify()))
+        c.bind("<Button-1>",click)
 
     def capture_window(self):
         self.root.withdraw()
@@ -387,8 +528,11 @@ class Snapline:
         ov.configure(bg="#10131b"); ov.overrideredirect(True)
         canvas = tk.Canvas(ov, bg="#10131b", highlightthickness=0, cursor="crosshair")
         canvas.pack(fill="both", expand=True)
+        self._manage_popup(ov, self._restore_after_capture_cancel, canvas)
         self._place_virtual_overlay(ov)
-        canvas.create_text(24, 24, anchor="nw", text="캡처할 창 위에 마우스를 올리고 클릭하세요  ·  Esc 취소",
+        prompt = ("스크롤할 페이지 위에서 클릭하세요  ·  Esc 취소" if on_select else
+                  "캡처할 창 위에 마우스를 올리고 클릭하세요  ·  Esc 취소")
+        canvas.create_text(24, 24, anchor="nw", text=prompt,
                            fill="white", font=("맑은 고딕", 14, "bold"))
         border = canvas.create_rectangle(0, 0, 1, 1, outline=self.RED, width=3, state="hidden")
         current = {"box": None, "hwnd": None}
@@ -425,12 +569,7 @@ class Snapline:
                 self.root.after(180, lambda: on_select(hwnd, box, (p.x,p.y)))
             else:
                 self.root.after(180, lambda: self._capture_window_box(box))
-        def cancel(_event=None):
-            if ov.winfo_exists(): ov.destroy()
-            self.root.deiconify(); self.root.lift()
         canvas.bind("<Button-1>", select)
-        ov.bind("<Escape>", cancel); canvas.bind("<Escape>", cancel)
-        ov.focus_force(); canvas.focus_set()
         update()
 
     def _capture_window_box(self, box):
@@ -453,7 +592,6 @@ class Snapline:
             messagebox.showerror(APP, f"캡처에 실패했습니다.\n{exc}")
 
     def capture_scroll(self):
-        messagebox.showinfo("스크롤 캡처", "캡처할 페이지의 내용 부분을 한 번 클릭하세요.\n끝까지 자동으로 스크롤하고 이미지를 연결합니다. Esc를 누르면 취소됩니다.")
         self.root.withdraw()
         self.root.after(250, lambda: self._window_picker(self._start_auto_scroll))
 
@@ -481,7 +619,9 @@ class Snapline:
         if getattr(self, "_auto_scroll", None) is None:
             return
         if ctypes.windll.user32.GetAsyncKeyState(0x1B)&0x8000:
-            self._auto_scroll_finish()
+            self._auto_scroll = None
+            self.status.set("스크롤 캡처를 취소했습니다.")
+            self._restore_after_capture_cancel()
             return
         self.root.after(80, self._poll_auto_scroll_cancel)
 
@@ -600,6 +740,7 @@ class Snapline:
     def _preview(self,image,saved):
         if ImageTk is None:return
         win=tk.Toplevel(self.root); win.title("캡처 미리보기"); win.configure(bg=self.BG); win.geometry("640x460")
+        self._manage_popup(win, focus=win)
         thumb=image.copy(); thumb.thumbnail((600,350)); photo=ImageTk.PhotoImage(thumb)
         tk.Label(win,image=photo,bg=self.BG).pack(padx=18,pady=18); win.image=photo
         tk.Label(win,text=f"{image.width} × {image.height}"+(f"   ·   {saved}" if saved else ""),bg=self.BG,fg=self.MUTED,wraplength=600).pack(padx=12,pady=4)
@@ -611,9 +752,96 @@ class Snapline:
         path=filedialog.asksaveasfilename(defaultextension=".png",filetypes=[("PNG 이미지","*.png"),("JPEG 이미지","*.jpg")])
         if path:image.save(path)
 
+    def show_updates(self):
+        existing = getattr(self, "_update_dialog", None)
+        if existing and existing.winfo_exists():
+            existing.lift(); existing.focus_force()
+            return
+        dlg = tk.Toplevel(self.root)
+        self._update_dialog = dlg
+        dlg.title("Snapline 업데이트"); dlg.geometry("450x245"); dlg.configure(bg=self.PANEL)
+        dlg.transient(self.root)
+        events, cancel = queue.Queue(), threading.Event()
+        def closed():
+            cancel.set()
+            self._update_dialog = None
+        self._manage_popup(dlg, on_close=closed, focus=dlg)
+        tk.Label(dlg, text="업데이트", bg=self.PANEL, fg=self.TEXT,
+                 font=("맑은 고딕", 16, "bold")).pack(anchor="w", padx=22, pady=(18, 4))
+        tk.Label(dlg, text=f"현재 버전 {app_version()}", bg=self.PANEL, fg=self.MUTED).pack(anchor="w", padx=22)
+        status = tk.StringVar(value="GitHub에서 최신 버전을 확인하고 있습니다.")
+        tk.Label(dlg, textvariable=status, bg=self.PANEL, fg=self.TEXT, wraplength=400,
+                 justify="left").pack(anchor="w", padx=22, pady=(14, 6))
+        progress = ttk.Progressbar(dlg, maximum=100, mode="determinate")
+        progress.pack(fill="x", padx=22, pady=4)
+        button = self._button(dlg, "확인 중…", lambda: None)
+        button.pack(anchor="e", padx=22, pady=12)
+
+        def work(kind, function):
+            def run():
+                try:
+                    result = function()
+                    if not cancel.is_set(): events.put((kind, result))
+                except Exception as exc:
+                    if not cancel.is_set(): events.put(("error", str(exc)))
+            threading.Thread(target=run, daemon=True).start()
+
+        def check():
+            status.set("GitHub에서 최신 버전을 확인하고 있습니다.")
+            button.configure(text="확인 중…", state="disabled")
+            progress["value"] = 0
+            work("release", latest_release)
+
+        def download(version, asset):
+            status.set("설치 파일을 내려받고 있습니다.")
+            button.configure(text="다운로드 중…", state="disabled")
+            work("downloaded", lambda: download_release(version, asset, cancel,
+                 lambda percent: events.put(("progress", percent))))
+
+        def install(path):
+            try:
+                subprocess.Popen([str(path)], cwd=str(path.parent))
+            except OSError as exc:
+                status.set(f"설치 파일을 열지 못했습니다. {exc}")
+                return
+            closed(); dlg.destroy()
+            self._exit_app()
+
+        def poll():
+            if not dlg.winfo_exists(): return
+            try:
+                while True:
+                    kind, value = events.get_nowait()
+                    if kind == "release":
+                        version, asset = value
+                        if version_parts(version) <= version_parts(app_version()):
+                            status.set("현재 버전이 최신입니다.")
+                            button.configure(text="다시 확인", state="normal", command=check)
+                        elif not asset:
+                            status.set(f"새 버전 {version}의 설치 파일이 아직 없습니다.")
+                            button.configure(text="다시 확인", state="normal", command=check)
+                        else:
+                            status.set(f"새 버전 {version}이 있습니다.")
+                            button.configure(text="설치 파일 받기", state="normal",
+                                             command=lambda v=version, a=asset: download(v, a))
+                    elif kind == "progress":
+                        progress["value"] = value
+                    elif kind == "downloaded" and value:
+                        progress["value"] = 100
+                        status.set("설치 파일을 받았습니다. 설치를 시작하면 Snapline이 종료됩니다.")
+                        button.configure(text="설치 시작", state="normal", command=lambda p=value: install(p))
+                    elif kind == "error":
+                        status.set(f"업데이트를 진행하지 못했습니다. {value}")
+                        button.configure(text="다시 확인", state="normal", command=check)
+            except queue.Empty:
+                pass
+            self.root.after(100, poll)
+
+        check(); poll()
+
     def show_history(self):
         dlg=tk.Toplevel(self.root);dlg.title("캡처 목록");dlg.geometry("620x420");dlg.configure(bg=self.PANEL)
-        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        self._manage_popup(dlg, focus=dlg)
         tk.Label(dlg,text="최근 캡처",bg=self.PANEL,fg=self.TEXT,font=("맑은 고딕",15,"bold")).pack(anchor="w",padx=18,pady=16)
         lb=tk.Listbox(dlg,bg=self.CARD,fg=self.TEXT,selectbackground=self.ACCENT,relief="flat");lb.pack(fill="both",expand=True,padx=18,pady=(0,14))
         for item in self.history:lb.insert("end",f"{item.get('time','')}   {item.get('size','')}   {Path(item.get('path','')).name}")
@@ -625,7 +853,7 @@ class Snapline:
 
     def show_settings(self):
         dlg=tk.Toplevel(self.root);dlg.title("설정");dlg.geometry("500x420");dlg.configure(bg=self.PANEL);dlg.transient(self.root)
-        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        self._manage_popup(dlg, focus=dlg)
         tk.Label(dlg,text="설정",bg=self.PANEL,fg=self.TEXT,font=("맑은 고딕",16,"bold")).pack(anchor="w",padx=22,pady=(20,12))
         tk.Label(dlg,text="저장 폴더",bg=self.PANEL,fg=self.MUTED).pack(anchor="w",padx=22)
         folder=tk.StringVar(value=self.settings.get("folder",DEFAULTS["folder"]))
@@ -649,10 +877,6 @@ class Snapline:
             dlg.focus_force()
         def capture_key(event):
             if not capture_state["active"]: return
-            if event.keysym in ("Escape",):
-                capture_state["active"]=False; capture_btn.configure(text="키 입력")
-                key_hint.set("입력을 취소했습니다")
-                return "break"
             if event.keysym in ("Control_L","Control_R","Shift_L","Shift_R","Alt_L","Alt_R"):
                 return "break"
             user32=ctypes.windll.user32
@@ -695,8 +919,13 @@ class Snapline:
             import winreg
             key=winreg.OpenKey(winreg.HKEY_CURRENT_USER,r"Software\Microsoft\Windows\CurrentVersion\Run",0,winreg.KEY_SET_VALUE)
             if enabled:
-                command = (f'"{sys.executable}"' if getattr(sys,"frozen",False)
-                           else f'"{sys.executable}" "{Path(__file__).resolve()}"')
+                if getattr(sys, "frozen", False):
+                    command = f'"{sys.executable}"'
+                else:
+                    pythonw = Path(sys.executable).with_name("pythonw.exe")
+                    if not pythonw.is_file():
+                        raise FileNotFoundError("pythonw.exe를 찾을 수 없습니다.")
+                    command = f'"{pythonw}" "{Path(__file__).resolve()}"'
                 winreg.SetValueEx(key,APP,0,winreg.REG_SZ,command)
             else:
                 try:winreg.DeleteValue(key,APP)
