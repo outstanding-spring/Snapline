@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "1.0.2"
+#define AppVersion "1.0.3"
 #endif
 #ifndef SourceDir
 #define SourceDir "dist\Snapline"
@@ -49,3 +49,30 @@ Name: "{autodesktop}\Snapline"; Filename: "{app}\Snapline.exe"; WorkingDir: "{ap
 
 [Run]
 Filename: "{app}\Snapline.exe"; Description: "Snapline 실행 (알림 영역에서 시작)"; Flags: postinstall nowait skipifsilent
+
+[Code]
+var
+  DeleteUpdateTemp: Boolean;
+  UpdateTempDir: String;
+
+function InitializeUninstall: Boolean;
+var
+  TempRoot: String;
+begin
+  Result := True;
+  DeleteUpdateTemp := False;
+  TempRoot := GetEnv('TMP');
+  if not DirExists(TempRoot) then TempRoot := GetEnv('TEMP');
+  if (TempRoot = '') or (ExtractFileDrive(TempRoot) = '') then Exit;
+  UpdateTempDir := AddBackslash(TempRoot) + 'Snapline-updates';
+  if DirExists(UpdateTempDir) and not UninstallSilent then
+    DeleteUpdateTemp := MsgBox('Snapline 업데이트 임시 파일도 삭제할까요?' + #13#10 +
+      '저장한 스크린샷과 설정은 유지됩니다.', mbConfirmation, MB_YESNO) = IDYES;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep = usPostUninstall) and DeleteUpdateTemp and DirExists(UpdateTempDir) then
+    if not DelTree(UpdateTempDir, True, True, True) then
+      MsgBox('업데이트 임시 파일 일부를 삭제하지 못했습니다.', mbInformation, MB_OK);
+end;

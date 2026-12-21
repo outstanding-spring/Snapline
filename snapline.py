@@ -26,7 +26,7 @@ except ImportError:
     Image = ImageGrab = ImageTk = None
 
 APP = "Snapline"
-SOURCE_VERSION = "1.0.2"
+SOURCE_VERSION = "1.0.3"
 RELEASE_API = "https://api.github.com/repos/outstanding-spring/Snapline/releases/latest"
 ROOT = Path(os.getenv("APPDATA", Path.home())) / "Snapline"
 CONFIG = ROOT / "settings.json"
@@ -140,6 +140,28 @@ def win32_capture_box(box):
     return desktop.crop(crop)
 
 
+class DesktopSnapshot:
+    """A single image of the virtual desktop and its screen coordinates."""
+    def __init__(self):
+        self.bounds = virtual_screen()
+        self.image = ImageGrab.grab(all_screens=True).convert("RGB")
+
+    def crop(self, box):
+        x, y, width, height = self.bounds
+        sx, sy = self.image.width / width, self.image.height / height
+        left, top, right, bottom = box
+        crop = (max(0, round((left-x)*sx)), max(0, round((top-y)*sy)),
+                min(self.image.width, round((right-x)*sx)), min(self.image.height, round((bottom-y)*sy)))
+        if crop[2] <= crop[0] or crop[3] <= crop[1]:
+            raise ValueError("선택 영역이 모니터 화면 밖에 있습니다.")
+        return self.image.crop(crop)
+
+    def display_image(self):
+        _, _, width, height = self.bounds
+        image = self.image.resize((width, height))
+        return Image.blend(image, Image.new("RGB", image.size, "#10131b"), .23)
+
+
 def enum_windows():
     user32 = ctypes.windll.user32
     result = []
@@ -158,6 +180,34 @@ def enum_windows():
     user32.EnumWindows(callback, 0)
     # EnumWindows reports the actual front-to-back z order. Keep it intact.
     return result
+
+
+def browser_header_height(hwnd):
+    """Return an approximate browser toolbar height for known browser windows."""
+    user32 = ctypes.windll.user32
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel32.OpenProcess.restype = wt.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    handle = kernel32.OpenProcess(0x1000, False, pid.value)
+    if not handle:
+        return 0
+    try:
+        name = ctypes.create_unicode_buffer(32768)
+        length = wt.DWORD(len(name))
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(length)):
+            return 0
+        if Path(name.value).name.lower() not in {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
+                                                  "opera.exe", "vivaldi.exe", "whale.exe", "arc.exe"}:
+            return 0
+        try: dpi = user32.GetDpiForWindow(wt.HWND(hwnd)) or 96
+        except AttributeError: dpi = 96
+        return round(90 * dpi / 96)
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def virtual_screen():
@@ -427,17 +477,37 @@ class Snapline:
         if not ok:
             raise ctypes.WinError()
 
-    def capture_region(self):
-        self.root.withdraw(); self.root.after(250, lambda: self._region_overlay())
+    def _freeze_screen(self, ready):
+        self.root.withdraw()
+        self.root.update_idletasks()
+        def capture():
+            try:
+                # Wait for the desktop compositor to remove the main window.
+                try: ctypes.windll.dwmapi.DwmFlush()
+                except (AttributeError, OSError): pass
+                snapshot = DesktopSnapshot()
+                ready(snapshot)
+            except Exception as exc:
+                self._restore_after_capture_cancel()
+                messagebox.showerror(APP, f"화면을 저장하지 못했습니다.\n{exc}")
+        self.root.after(0, capture)
 
-    def _region_overlay(self, on_done=None):
-        vx, vy, vw, vh = virtual_screen()
+    def _show_snapshot(self, canvas, snapshot):
+        canvas.image = ImageTk.PhotoImage(snapshot.display_image())
+        canvas.create_image(0, 0, anchor="nw", image=canvas.image)
+
+    def capture_region(self):
+        self._freeze_screen(self._region_overlay)
+
+    def _region_overlay(self, snapshot, on_done=None):
+        vx, vy, vw, vh = snapshot.bounds
         overlay = tk.Toplevel(self.root)
         overlay.attributes("-topmost", True)
-        overlay.attributes("-alpha", .23); overlay.configure(bg="#11131b"); overlay.overrideredirect(True)
+        overlay.configure(bg="#11131b"); overlay.overrideredirect(True)
         canvas = tk.Canvas(overlay, bg="#11131b", highlightthickness=0, cursor="crosshair"); canvas.pack(fill="both", expand=True)
         self._manage_popup(overlay, self._restore_after_capture_cancel, canvas)
         self._place_virtual_overlay(overlay)
+        self._show_snapshot(canvas, snapshot)
         canvas.create_text(24, 24, anchor="nw", text="드래그하여 캡처 영역을 지정하세요  ·  Esc 취소", fill="white", font=("맑은 고딕", 14, "bold"))
         state = {"start": None, "rect": None, "guides": []}
         def down(e): state["start"] = (e.x+vx, e.y+vy)
@@ -459,7 +529,7 @@ class Snapline:
             box = (min(x1,ex), min(y1,ey), max(x1,ex), max(y1,ey))
             overlay.destroy()
             if box[2]-box[0] > 4 and box[3]-box[1] > 4:
-                self.root.after(150, lambda: self._capture_box(box, on_done))
+                self._capture_box(box, on_done, snapshot)
             else:
                 self.root.deiconify()
         canvas.bind("<ButtonPress-1>", down); canvas.bind("<B1-Motion>", move); canvas.bind("<ButtonRelease-1>", up)
@@ -467,7 +537,7 @@ class Snapline:
         canvas.bind("<Motion>", lambda e: None)
 
     def capture_full(self):
-        self.root.withdraw(); self.root.after(250, lambda: self._finish_capture(ImageGrab.grab(all_screens=True).convert("RGB")))
+        self._freeze_screen(lambda snapshot: self._finish_capture(snapshot.image))
 
     def capture_size(self):
         dlg = tk.Toplevel(self.root)
@@ -491,45 +561,44 @@ class Snapline:
             except ValueError:
                 hint.set("가로와 세로에 1 이상의 정수를 입력하세요.")
                 return "break"
-            dlg.destroy(); self.root.withdraw()
-            self.root.after(250, lambda: self._size_overlay(w, h))
+            dlg.destroy()
+            self._freeze_screen(lambda snapshot: self._size_overlay(w, h, snapshot))
             return "break"
         self._button(dlg, "위치 선택", start).pack(anchor="e", padx=20, pady=(4, 16))
         self._manage_popup(dlg, focus=entries[0])
         dlg.bind("<Return>", start)
 
-    def _size_overlay(self, w, h):
-        vx, vy, vw, vh = virtual_screen()
-        ov = tk.Toplevel(self.root); ov.attributes("-topmost", True); ov.attributes("-alpha", .12); ov.configure(bg="#10131b"); ov.overrideredirect(True)
+    def _size_overlay(self, w, h, snapshot):
+        vx, vy, vw, vh = snapshot.bounds
+        ov = tk.Toplevel(self.root); ov.attributes("-topmost", True); ov.configure(bg="#10131b"); ov.overrideredirect(True)
         c = tk.Canvas(ov, bg="#10131b", highlightthickness=0, cursor="crosshair"); c.pack(fill="both", expand=True)
         self._manage_popup(ov, self._restore_after_capture_cancel, c)
         self._place_virtual_overlay(ov)
+        self._show_snapshot(c, snapshot)
         c.create_text(24,24,anchor="nw",text=f"{w} × {h} 영역을 둘 위치를 클릭하세요  ·  Esc 취소",fill="white",font=("맑은 고딕",14,"bold"))
         rect = c.create_rectangle(0,0,w,h,outline=self.RED,width=3)
         c.bind("<Motion>",lambda e:c.coords(rect,e.x,e.y,e.x+w,e.y+h))
         def click(e):
             box=(e.x+vx,e.y+vy,e.x+vx+w,e.y+vy+h); ov.destroy()
-            self.root.after(150,lambda:self._capture_box(box))
+            self._capture_box(box, snapshot=snapshot)
         c.bind("<Button-1>",click)
 
     def capture_window(self):
-        self.root.withdraw()
-        self.root.after(250, self._window_picker)
+        self._freeze_screen(self._window_picker)
 
-    def _window_picker(self, on_select=None):
+    def _window_picker(self, snapshot, on_select=None):
         user32 = ctypes.windll.user32
-        vx, vy, vw, vh = virtual_screen()
+        vx, vy, vw, vh = snapshot.bounds
         own_pid = os.getpid()
+        windows = [item for item in enum_windows() if item[1] != own_pid]
         ov = tk.Toplevel(self.root)
         ov.attributes("-topmost", True)
-        # Keep the picker click target active; a color-key transparent window
-        # lets clicks fall through on some Windows/Tk builds.
-        ov.attributes("-alpha", .16)
         ov.configure(bg="#10131b"); ov.overrideredirect(True)
         canvas = tk.Canvas(ov, bg="#10131b", highlightthickness=0, cursor="crosshair")
         canvas.pack(fill="both", expand=True)
         self._manage_popup(ov, self._restore_after_capture_cancel, canvas)
         self._place_virtual_overlay(ov)
+        self._show_snapshot(canvas, snapshot)
         prompt = ("스크롤할 페이지 위에서 클릭하세요  ·  Esc 취소" if on_select else
                   "캡처할 창 위에 마우스를 올리고 클릭하세요  ·  Esc 취소")
         canvas.create_text(24, 24, anchor="nw", text=prompt,
@@ -540,9 +609,7 @@ class Snapline:
         def find_target(x, y):
             # EnumWindows is front-to-back: the first matching window is the
             # one actually visible at the pointer, not a covered window behind it.
-            for hwnd, pid, _title, box in enum_windows():
-                if pid == own_pid:
-                    continue
+            for hwnd, pid, _title, box in windows:
                 if box[0] <= x < box[2] and box[1] <= y < box[3]:
                     return hwnd, box
             return None, None
@@ -568,20 +635,20 @@ class Snapline:
             if on_select:
                 self.root.after(180, lambda: on_select(hwnd, box, (p.x,p.y)))
             else:
-                self.root.after(180, lambda: self._capture_window_box(box))
+                self._capture_window_box(box, snapshot)
         canvas.bind("<Button-1>", select)
         update()
 
-    def _capture_window_box(self, box):
+    def _capture_window_box(self, box, snapshot):
         try:
-            self._finish_capture(win32_capture_box(box))
+            self._finish_capture(snapshot.crop(box))
         except Exception as exc:
             self.root.deiconify(); self.root.lift()
             messagebox.showerror(APP, f"창 캡처에 실패했습니다.\n{exc}")
 
-    def _capture_box(self, box, on_done=None):
+    def _capture_box(self, box, on_done=None, snapshot=None):
         try:
-            image = win32_capture_box(box)
+            image = snapshot.crop(box) if snapshot else win32_capture_box(box)
             if on_done:
                 self.root.deiconify()
                 on_done(image)
@@ -592,8 +659,7 @@ class Snapline:
             messagebox.showerror(APP, f"캡처에 실패했습니다.\n{exc}")
 
     def capture_scroll(self):
-        self.root.withdraw()
-        self.root.after(250, lambda: self._window_picker(self._start_auto_scroll))
+        self._freeze_screen(lambda snapshot: self._window_picker(snapshot, self._start_auto_scroll))
 
     def _start_auto_scroll(self, hwnd, window_box, point):
         user32 = ctypes.windll.user32
@@ -610,7 +676,8 @@ class Snapline:
         user32.SetForegroundWindow(hwnd)
         user32.SetCursorPos(point[0], point[1])
         self._auto_scroll = {"hwnd": hwnd, "box": box, "point": point,
-                             "images": [], "steps": 0, "unchanged": 0}
+                             "images": [], "steps": 0, "unchanged": 0,
+                             "browser_height": browser_header_height(hwnd)}
         self.status.set("스크롤 캡처 중… 페이지 끝까지 자동으로 내립니다.")
         self.root.after(80, self._poll_auto_scroll_cancel)
         self.root.after(300, self._auto_scroll_first_frame)
@@ -684,28 +751,51 @@ class Snapline:
             self._auto_scroll = None
             self.root.deiconify(); self.root.lift()
             return
-        merged = self._stitch(state["images"])
+        merged = self._stitch(state["images"], state["browser_height"])
         self._auto_scroll = None
         self.status.set(f"스크롤 캡처 완료 · {len(state['images'])}개 화면 연결")
         self._finish_capture(merged)
 
-    def _stitch(self, images):
+    @staticmethod
+    def _browser_crop_top(images, estimate):
+        if not estimate or not images: return 0
+        height = images[0].height
+        estimate = min(estimate, height // 3)
+        if len(images) < 2: return estimate
+        # Find where the stationary browser toolbar gives way to scrolling content.
+        width = 64
+        frames = [im.convert("L").resize((width, height)).tobytes() for im in images[:3]]
+        differences = []
+        for y in range(height):
+            start = y * width
+            differences.append(max(sum(abs(a-b) for a,b in zip(first[start:start+width], second[start:start+width])) / width
+                                   for first,second in zip(frames, frames[1:])))
+        low, high = max(24, int(estimate * .65)), min(height // 3, int(estimate * 1.55))
+        for y in range(low, max(low, high - 8)):
+            if sum(differences[y:y+8]) / 8 > 8:
+                return max(0, y - 2)
+        return estimate
+
+    def _stitch(self, images, browser_height=0):
+        from PIL import ImageChops, ImageStat
+        top = self._browser_crop_top(images, browser_height)
+        if top:
+            images = [im.crop((0, top, im.width, im.height)) for im in images]
         if len(images)==1:return images[0]
         width=max(im.width for im in images); pieces=[images[0]]
         for prev,cur in zip(images,images[1:]):
             max_search=min(prev.height,cur.height)
-            probe_h=min(240,max_search); probe_w=min(96,min(prev.width,cur.width))
+            probe_h=min(320,max_search); probe_w=min(80,min(prev.width,cur.width))
             a=prev.convert("L").resize((probe_w,probe_h))
             b=cur.convert("L").resize((probe_w,probe_h))
-            start=max(12,int(probe_h*.12)); end=int(probe_h*.92)
-            best=0; score=float("inf")
-            for overlap in range(start,end):
+            best=0; score=float("inf"); raw_score=float("inf")
+            for overlap in range(max(8,int(probe_h*.12)), max(9,probe_h-1)):
                 ah=a.crop((0,probe_h-overlap,probe_w,probe_h))
                 bh=b.crop((0,0,probe_w,overlap))
-                diff=sum(abs(x-y) for x,y in zip(ah.getdata(),bh.getdata()))/(probe_w*overlap)
-                if diff<score:score=diff;best=overlap
-            best=round(best*max_search/probe_h)
-            if score>38: best=0
+                diff=ImageStat.Stat(ImageChops.difference(ah,bh)).mean[0]
+                rank=diff + 2 * probe_h / overlap
+                if rank<score: score=rank; raw_score=diff; best=overlap
+            best=round(best*max_search/probe_h) if raw_score <= 38 else 0
             pieces.append(cur.crop((0,best,cur.width,cur.height)))
         canvas=Image.new("RGB",(width,sum(p.height for p in pieces)),"white"); y=0
         for piece in pieces:canvas.paste(piece,(0,y));y+=piece.height
